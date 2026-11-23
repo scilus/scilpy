@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 
-import gc
 import logging
 from time import time
 import warnings
@@ -114,7 +113,6 @@ class BundleSeg(object):
                              'the tractogram')
             return [], []
         del self.neighb_centroids, self.model_centroids
-        gc.collect()
 
         pruned_indices, pruned_scores = self.prune_far_from_model(
             pruning_thr=pruning_thr)
@@ -162,10 +160,13 @@ class BundleSeg(object):
         close_clusters_indices = np.array(np.where(mins != np.inf)[0],
                                           dtype=np.uint32)
 
-        self.neighb_indices = []
-        for i in close_clusters_indices:
-            self.neighb_indices.extend(self.wb_clusters_indices[i])
-        self.neighb_indices = np.array(self.neighb_indices, dtype=np.uint32)
+        if close_clusters_indices.size == 0:
+            self.neighb_indices = np.empty(0, dtype=np.uint32)
+            return 0
+
+        self.neighb_indices = np.concatenate(
+            [self.wb_clusters_indices[i] for i in close_clusters_indices]
+        ).astype(np.uint32, copy=False)
 
         self.neighb_centroids = ArraySequence([self.wb_centroids[i]
                                                for i in close_clusters_indices])
@@ -284,16 +285,13 @@ class BundleSeg(object):
                 tmp_dist_mat = fss.radius_search(
                     neighb_streamlines[chuck_id:chuck_id+CHUNK_SIZE],
                     pruning_thr)
-                tmp_dist_mat.data = tmp_dist_mat.data.astype(np.float32)
-                dist_mat_list.append(tmp_dist_mat.copy())
-                del tmp_dist_mat
-                gc.collect()
+                tmp_dist_mat.data = tmp_dist_mat.data.astype(
+                    np.float32, copy=False)
+                dist_mat_list.append(tmp_dist_mat)
 
             dist_mat = vstack(dist_mat_list)
-            for tmp_dist_mat in dist_mat_list:
-                del tmp_dist_mat
-            gc.collect()
-            dist_mat.data = dist_mat.data.astype(np.float32)
+            del dist_mat_list
+            dist_mat.data = dist_mat.data.astype(np.float32, copy=False)
             dist_mat = dist_mat.T
 
         logger.debug(f'Fast search took of dimensions {dist_mat.shape}: '
@@ -307,7 +305,6 @@ class BundleSeg(object):
 
         del dist_mat, neighb_streamlines
         del fss.ref_slines, fss.bin_dict, fss
-        gc.collect()
 
         # If no streamlines were recognized, return an empty array
         if len(non_zero_ids) != 0:

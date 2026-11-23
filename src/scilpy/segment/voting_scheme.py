@@ -4,7 +4,6 @@ import gc
 from itertools import product, repeat
 import json
 import logging
-from multiprocessing import Manager
 import multiprocessing
 import os
 from time import time
@@ -12,15 +11,18 @@ import warnings
 
 from dipy.io.streamline import save_tractogram, load_tractogram
 from dipy.io.stateful_tractogram import StatefulTractogram
-from dipy.segment.clustering import qbx_and_merge
+from dipy.segment.clustering import (AveragePointwiseEuclideanMetric,
+                                     QuickBundlesX)
 from dipy.tracking.streamline import transform_streamlines
 import nibabel as nib
 from nibabel.streamlines.array_sequence import ArraySequence
+from numba import njit
 import numpy as np
 
 from scilpy.io.streamlines import streamlines_to_memmap
 from scilpy.segment.bundleseg import BundleSeg
 from scilpy.utils import get_duration
+from scilpy.utils.dipy_hotpath import DIPY_BUNDLESEG, undecorated_dipy
 
 logger = logging.getLogger("BundleSeg")
 
@@ -30,6 +32,136 @@ global MCT, TCT
 MCT, TCT = 4, 12
 # TCT means Tractogram Clustering Threshold (mm)
 # MCT means Model Clustering Threshold (mm)
+
+_SHARED_RESAMPLED = None
+_SHARED_BSG = None
+
+
+@njit(cache=True)
+def _resample_streamlines_numba(data, offsets, lengths, nb_pts):
+    """Resample an ArraySequence's flat buffers to (N, nb_pts, 3) float32
+    without Python per-streamline iteration (single-threaded, fork-safe)."""
+    n = len(lengths)
+    out = np.empty((n, nb_pts, 3), dtype=np.float32)
+    if n == 0:
+        return out
+    max_len = 0
+    for i in range(n):
+        if lengths[i] > max_len:
+            max_len = lengths[i]
+    cum = np.empty(max_len, dtype=np.float64)
+    for i in range(n):
+        off = offsets[i]
+        m = lengths[i]
+        if m <= 1:
+            for k in range(nb_pts):
+                out[i, k, 0] = data[off, 0]
+                out[i, k, 1] = data[off, 1]
+                out[i, k, 2] = data[off, 2]
+            continue
+        cum[0] = 0.0
+        for j in range(1, m):
+            dx = float(data[off + j, 0]) - float(data[off + j - 1, 0])
+            dy = float(data[off + j, 1]) - float(data[off + j - 1, 1])
+            dz = float(data[off + j, 2]) - float(data[off + j - 1, 2])
+            cum[j] = cum[j - 1] + np.sqrt(dx * dx + dy * dy + dz * dz)
+        total = cum[m - 1]
+        out[i, 0, 0] = data[off, 0]
+        out[i, 0, 1] = data[off, 1]
+        out[i, 0, 2] = data[off, 2]
+        out[i, nb_pts - 1, 0] = data[off + m - 1, 0]
+        out[i, nb_pts - 1, 1] = data[off + m - 1, 1]
+        out[i, nb_pts - 1, 2] = data[off + m - 1, 2]
+        if total == 0.0:
+            for k in range(1, nb_pts - 1):
+                out[i, k, 0] = data[off, 0]
+                out[i, k, 1] = data[off, 1]
+                out[i, k, 2] = data[off, 2]
+            continue
+        step = total / (nb_pts - 1)
+        j = 1
+        for k in range(1, nb_pts - 1):
+            target = k * step
+            while j < m - 1 and cum[j] < target:
+                j += 1
+            seg = cum[j] - cum[j - 1]
+            t = (target - cum[j - 1]) / seg if seg > 0.0 else 0.0
+            out[i, k, 0] = data[off + j - 1, 0] + t * (
+                data[off + j, 0] - data[off + j - 1, 0])
+            out[i, k, 1] = data[off + j - 1, 1] + t * (
+                data[off + j, 1] - data[off + j - 1, 1])
+            out[i, k, 2] = data[off + j - 1, 2] + t * (
+                data[off + j, 2] - data[off + j - 1, 2])
+    return out
+
+
+def _qbx_chunk_worker(args):
+    start, end, thresholds, chunk_seed = args
+    chunk = _SHARED_RESAMPLED[start:end]
+    rng = np.random.RandomState(chunk_seed)
+    ordering = rng.permutation(len(chunk))
+    qbx = QuickBundlesX(thresholds, metric=AveragePointwiseEuclideanMetric())
+    cm = qbx.cluster(chunk, ordering=ordering).get_clusters(len(thresholds))
+    return (
+        [c.centroid.astype(np.float32) for c in cm],
+        [np.asarray(c.indices, dtype=np.uint32) + np.uint32(start)
+         for c in cm],
+    )
+
+
+def _fast_qbx_and_merge(resampled, thresholds, rng, nbr_processes=1):
+    """Run QuickBundlesX + merge on pre-resampled (N, nb_pts, 3) float32
+    streamlines, parallelizing across fork workers when N is large."""
+    global _SHARED_RESAMPLED
+    n = len(resampled)
+    use_parallel = (
+        nbr_processes > 1
+        and n >= 50000
+        and 'fork' in multiprocessing.get_all_start_methods()
+    )
+    if use_parallel:
+        _SHARED_RESAMPLED = resampled
+        try:
+            splits = np.linspace(0, n, nbr_processes + 1, dtype=np.int64)
+            seeds = rng.randint(0, 2**31 - 1, size=nbr_processes)
+            tasks = [(int(splits[i]), int(splits[i + 1]),
+                      thresholds, int(seeds[i]))
+                     for i in range(nbr_processes)]
+            ctx = multiprocessing.get_context('fork')
+            with ctx.Pool(nbr_processes) as pool:
+                chunk_results = pool.map(_qbx_chunk_worker, tasks)
+        finally:
+            _SHARED_RESAMPLED = None
+        all_centroids = []
+        all_indices = []
+        for cents, inds in chunk_results:
+            all_centroids.extend(cents)
+            all_indices.extend(inds)
+    else:
+        ordering = rng.choice(n, n, replace=False)
+        qbx = QuickBundlesX(thresholds,
+                            metric=AveragePointwiseEuclideanMetric())
+        cm = qbx.cluster(resampled, ordering=ordering).get_clusters(
+            len(thresholds))
+        all_centroids = [c.centroid.astype(np.float32) for c in cm]
+        all_indices = [np.asarray(c.indices, dtype=np.uint32) for c in cm]
+
+    qbx_merge = QuickBundlesX([thresholds[-1]],
+                              metric=AveragePointwiseEuclideanMetric())
+    merge_order = rng.choice(len(all_centroids), len(all_centroids),
+                             replace=False)
+    merged = qbx_merge.cluster(all_centroids,
+                               ordering=merge_order).get_clusters(1)
+
+    centroids = ArraySequence([c.centroid for c in merged])
+    clusters_indices = ArraySequence([
+        np.concatenate([all_indices[i] for i in c.indices]).astype(
+            np.uint32, copy=False)
+        for c in merged
+    ])
+    clusters_indices._data = clusters_indices._data.astype(
+        np.uint32, copy=False)
+    return centroids, clusters_indices
 
 
 class VotingScheme(object):
@@ -149,36 +281,39 @@ class VotingScheme(object):
     def _save_recognized_bundles(self, input_tractograms_path, reference,
                                  bundle_names,
                                  bundles_wise_vote, bundles_wise_score,
-                                 minimum_vote, extension):
+                                 minimum_vote, extension, results_dict=None):
         """
         Will save multiple TRK/TCK file and results.json (contains indices)
         To preserve DPS and DPP but preserve memory, will reload each input
         tractogram.
-
-        Parameters
-        ----------
-        input_tractograms_path : list
-            List of input tractograms path used to reload the streamlines.
-        reference : str
-            Reference file for the header.
-        bundle_names : list
-            Bundle names as defined in the configuration file.
-            Will save the bundle using that filename and the extension.
-        bundles_wise_vote : lil_matrix
-            Array of vote of shape (nbr_bundles x nbr_streamlines).
-        bundles_wise_score : lil_matrix
-            Array of score of shape (nbr_bundles x nbr_streamlines).
-        minimum_vote : np.ndarray
-            Value for the vote ratio for a streamline to be considered.
-            (0 < minimal_vote < 1)
-        extension : str
-            Extension for file saving (TRK or TCK).
         """
-        results_dict = {}
+        if results_dict is None:
+            results_dict = {}
+            for bundle_id in range(len(bundle_names)):
+                basename = os.path.splitext(bundle_names[bundle_id])[0]
+                if basename not in results_dict:
+                    streamlines_id = self._find_max_in_sparse_matrix(
+                        bundle_id,
+                        minimum_vote[bundle_id],
+                        bundles_wise_vote)
+                    if len(streamlines_id) == 0:
+                        streamlines_id = np.array([], dtype=np.uint32)
+                    logger.info(f"{bundle_names[bundle_id]} final recognition "
+                                f"got {len(streamlines_id)} streamlines")
+                    scores = np.array([], dtype=np.float16)
+                    if len(streamlines_id) > 0:
+                        scores = bundles_wise_score[
+                            bundle_id, streamlines_id].flatten()
+                    results_dict[basename] = {
+                        "indices": streamlines_id.tolist(),
+                        "scores": scores.tolist(),
+                    }
+
+        single_input = len(input_tractograms_path) == 1
         results_sft = {}
         tot_sft_len = 0
 
-        # To avoid load all inputs tractograms to slice them, reload each
+        # To avoid loading all input tractograms to slice them, reload each
         # one after the other and keep track of the indices/streamlines only
         for in_tractogram in input_tractograms_path:
             sft = load_tractogram(in_tractogram, reference)
@@ -186,44 +321,31 @@ class VotingScheme(object):
             for bundle_id in range(len(bundle_names)):
                 # All models of the same bundle have the same basename
                 basename = os.path.splitext(bundle_names[bundle_id])[0]
-                if basename not in results_dict:
-                    streamlines_id = self._find_max_in_sparse_matrix(
-                        bundle_id,
-                        minimum_vote[bundle_id],
-                        bundles_wise_vote)
-
-                    if len(streamlines_id) == 0:
-                        streamlines_id = np.array([], dtype=np.uint32)
-                    logger.info(f"{bundle_names[bundle_id]} final recognition got "
-                                f"{len(streamlines_id)} streamlines")
-
-                    scores = np.array([], dtype=np.float16)
-                    if len(streamlines_id) > 0:
-                        scores = bundles_wise_score[bundle_id,
-                                                    streamlines_id].flatten()
-
-                    results_dict[basename] = {"indices": streamlines_id.tolist(),
-                                              "scores": scores.tolist()}
-                else:
-                    streamlines_id = np.array(
-                        results_dict[basename]["indices"])
+                streamlines_id = np.asarray(
+                    results_dict[basename]["indices"], dtype=np.int64)
 
                 # Need to make sure the indices are valid for this sft
                 # Convert back to local indices (for this sft)
                 if len(sft) and len(streamlines_id):
-                    streamlines_id = streamlines_id[streamlines_id >= tot_sft_len]
-                    streamlines_id = streamlines_id[streamlines_id <
-                                                    tot_sft_len + curr_sft_len]
-                else:
+                    streamlines_id = streamlines_id[
+                        streamlines_id >= tot_sft_len]
+                    streamlines_id = streamlines_id[
+                        streamlines_id < tot_sft_len + curr_sft_len]
+                elif not (single_input and self.save_empty):
                     continue
 
-                # If the user asked to ignore metadata, remove it (simpler)
                 if len(streamlines_id) > 0:
                     new_sft = sft[streamlines_id - tot_sft_len]
                 else:
                     new_sft = StatefulTractogram.from_sft([], sft)
 
-                if basename in results_sft:
+                if single_input:
+                    if len(new_sft) > 0 or self.save_empty:
+                        new_sft.remove_invalid_streamlines()
+                        save_tractogram(new_sft, os.path.join(
+                            self.output_directory, basename + extension))
+                    del new_sft
+                elif basename in results_sft:
                     try:
                         results_sft[basename] += new_sft
                     except ValueError:
@@ -233,10 +355,10 @@ class VotingScheme(object):
                                          f"try --ignore_metadata.")
                 else:
                     results_sft[basename] = new_sft
-            tot_sft_len += len(sft)
+            del sft
+            tot_sft_len += curr_sft_len
 
-        # Once everything is done, save all bundles, at the moment only
-        # the bundles are held in memory (typically 1/10th of the tractogram)
+        # Save merged bundles when multiple input tractograms were given
         for basename in results_sft:
             sft = results_sft[basename]
             if len(sft) > 0 or self.save_empty:
@@ -263,12 +385,14 @@ class VotingScheme(object):
         seed : int
             Seed for the RandomState.
         """
-        # Load the subject tractogram
+        global _SHARED_BSG
+        # Load the subject tractogram without copying when there is one file
         load_timer = time()
         reference = input_tractograms_path[0] if reference is None else reference
 
-        wb_streamlines = ArraySequence()
-        for in_tractogram in input_tractograms_path:
+        wb_streamlines = nib.streamlines.load(
+            input_tractograms_path[0]).streamlines
+        for in_tractogram in input_tractograms_path[1:]:
             wb_streamlines.extend(
                 nib.streamlines.load(in_tractogram).streamlines)
         len_wb_streamlines = len(wb_streamlines)
@@ -282,54 +406,61 @@ class VotingScheme(object):
         model_bundles_dict, bundle_names, bundle_count = \
             self._load_bundles_dictionary()
 
+        # Write float16 memmap and resample to 12 pts, then free the full
+        # float32 streamlines BEFORE running QuickBundlesX.
+        tmp_dir, tmp_memmap_filenames = streamlines_to_memmap(wb_streamlines,
+                                                              "float16")
+        cluster_timer = time()
+        resampled = _resample_streamlines_numba(
+            wb_streamlines._data, wb_streamlines._offsets,
+            wb_streamlines._lengths, 12)
+        del wb_streamlines
+        gc.collect()
+
         thresholds = [45, 35, 25, TCT]
         rng = np.random.RandomState(seed)
-        cluster_timer = time()
         with warnings.catch_warnings(record=True) as _:
-            cluster_map = qbx_and_merge(wb_streamlines,
-                                        thresholds,
-                                        nb_pts=12, rng=rng,
-                                        verbose=False)
-
-        clusters_indices = []
-        for cluster in cluster_map.clusters:
-            clusters_indices.append(cluster.indices)
-        centroids = ArraySequence(cluster_map.centroids)
-        clusters_indices = ArraySequence(clusters_indices)
-        clusters_indices._data = clusters_indices._data.astype(np.uint32)
+            with undecorated_dipy(DIPY_BUNDLESEG):
+                centroids, clusters_indices = _fast_qbx_and_merge(
+                    resampled, thresholds, rng, nbr_processes=nbr_processes)
+        del resampled
+        gc.collect()
 
         logger.info(f"QBx with seed {seed} at {TCT}mm took "
                     f"{get_duration(cluster_timer)}sec. gave "
-                    f"{len(cluster_map.centroids)} centroids")
-
-        tmp_dir, tmp_memmap_filenames = streamlines_to_memmap(wb_streamlines,
-                                                              "float16")
-
-        # Memory cleanup (before multiprocessing)
-        cluster_map.refdata = None
-        for ref in gc.get_referrers(cluster_map) + \
-                gc.get_referrers(wb_streamlines):
-            if isinstance(ref, ArraySequence):
-                del ref._data
-            del ref
-        del wb_streamlines, cluster_map
-        gc.collect()
-        # End of memory cleanup
+                    f"{len(centroids)} centroids")
 
         bsg = BundleSeg(tmp_memmap_filenames, self.transformation,
                         clusters_indices, centroids, rng=rng)
 
-        # Update all BundleSeg initialisation into a single dictionnary
-        with Manager() as manager:
-            model_bundles_dict = manager.dict(model_bundles_dict)
-            pool = multiprocessing.Pool(nbr_processes)
-            all_recognized_dict = pool.imap_unordered(
-                single_recognize,
-                zip(repeat(bsg), model_bundles_dict.keys(),
-                    model_bundles_dict.values(),
-                    repeat(bundle_names)))
-            pool.close()
-            pool.join()
+        use_fork = (nbr_processes > 1
+                    and 'fork' in multiprocessing.get_all_start_methods())
+        with undecorated_dipy(DIPY_BUNDLESEG, carriers=[bsg]):
+            if nbr_processes == 1:
+                tasks = list(zip(repeat(bsg), model_bundles_dict.keys(),
+                                 model_bundles_dict.values(),
+                                 repeat(bundle_names)))
+                all_recognized_dict = [single_recognize(t) for t in tasks]
+            elif use_fork:
+                _SHARED_BSG = bsg
+                try:
+                    tasks = list(zip(repeat(None), model_bundles_dict.keys(),
+                                     model_bundles_dict.values(),
+                                     repeat(bundle_names)))
+                    ctx = multiprocessing.get_context('fork')
+                    with ctx.Pool(nbr_processes) as pool:
+                        all_recognized_dict = list(pool.imap_unordered(
+                            single_recognize, tasks))
+                finally:
+                    _SHARED_BSG = None
+            else:
+                tasks = list(zip(repeat(bsg), model_bundles_dict.keys(),
+                                 model_bundles_dict.values(),
+                                 repeat(bundle_names)))
+                with multiprocessing.Pool(nbr_processes) as pool:
+                    all_recognized_dict = list(pool.imap_unordered(
+                        single_recognize, tasks))
+        del bsg, clusters_indices, centroids
 
         logger.info(f"BundleSeg took {get_duration(total_timer)} sec. for "
                     f"{len(bundle_names)} bundles from {len(self.atlas_dir)} atlas")
@@ -349,6 +480,7 @@ class VotingScheme(object):
                 bundles_wise_vote[bundle_id, recognized_indices.T] += 1
                 bundles_wise_score[bundle_id,
                                    recognized_indices.T] += recognized_scores
+        del all_recognized_dict
 
         bundles_wise_score[bundles_wise_vote != 0] \
             /= bundles_wise_vote[bundles_wise_vote != 0]
@@ -358,15 +490,38 @@ class VotingScheme(object):
         minimum_vote[np.logical_and(minimum_vote > 0, minimum_vote < 1)] = 1
         minimum_vote = minimum_vote.astype(np.uint8)
 
+        # Extract final indices & scores and free the dense vote/score arrays
+        # before reloading the tractograms for saving.
+        results_dict = {}
+        for bundle_id in range(len(bundle_names)):
+            basename = os.path.splitext(bundle_names[bundle_id])[0]
+            if basename not in results_dict:
+                streamlines_id = self._find_max_in_sparse_matrix(
+                    bundle_id, minimum_vote[bundle_id], bundles_wise_vote)
+                if len(streamlines_id) == 0:
+                    streamlines_id = np.array([], dtype=np.uint32)
+                logger.info(f"{bundle_names[bundle_id]} final recognition got "
+                            f"{len(streamlines_id)} streamlines")
+                scores = np.array([], dtype=np.float16)
+                if len(streamlines_id) > 0:
+                    scores = bundles_wise_score[
+                        bundle_id, streamlines_id].flatten()
+                results_dict[basename] = {
+                    "indices": streamlines_id.tolist(),
+                    "scores": scores.tolist(),
+                }
+        del bundles_wise_vote, bundles_wise_score
+        gc.collect()
+
         _, ext = os.path.splitext(input_tractograms_path[0])
 
         save_timer = time()
         self._save_recognized_bundles(input_tractograms_path,
                                       reference,
                                       bundle_names,
-                                      bundles_wise_vote,
-                                      bundles_wise_score,
-                                      minimum_vote, ext)
+                                      None, None,
+                                      minimum_vote, ext,
+                                      results_dict=results_dict)
         tmp_dir.cleanup()
         saved_bundles = [f for f in os.listdir(self.output_directory)
                          if os.path.splitext(f)[1] in [".trk", ".tck"]]
@@ -414,7 +569,7 @@ def single_recognize(args):
         recognized_scores : (numpy.ndarray)
             Scores of the recognized streamlines.
     """
-    bsg = args[0]
+    bsg = args[0] if args[0] is not None else _SHARED_BSG
     model_filepath = args[1]
     bundle_pruning_thr = args[2]
     bundle_names = args[3]
