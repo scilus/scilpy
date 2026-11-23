@@ -65,23 +65,28 @@ def test_resample_streamlines_numba_empty_streamline():
         _resample_streamlines_numba(data, offsets, lengths, 12)
 
 
-def test_fast_qbx_and_merge_chunks_independent_of_processes():
+def test_fast_qbx_and_merge_chunks_independent_of_processes(monkeypatch):
+    # Same seed, same clusters for any number of processes (the chunks only
+    # depend on the number of streamlines).
+    import scilpy.segment.voting_scheme as voting_scheme
+    monkeypatch.setattr(voting_scheme, 'QBX_CHUNK_SIZE', 20000,
+                        raising=False)
     rng = np.random.default_rng(2)
+    n = 60000
     base = np.linspace(0, 20, 12)[:, None] * np.array([[1.0, 0.0, 0.0]])
-    resampled = np.stack([
-        (base + rng.normal(scale=0.5, size=(12, 3))
-         + np.array([0.0, 30.0 * (i % 4), 0.0])).astype(np.float32)
-        for i in range(200)
-    ])
+    resampled = (base[None] + rng.normal(scale=0.5, size=(n, 12, 3))
+                 + np.array([0.0, 30.0, 0.0]) * (np.arange(n) % 4)[:, None,
+                                                                   None])
+    resampled = resampled.astype(np.float32)
     results = []
     for nbr_processes in (1, 3):
         centroids, clusters_indices = _fast_qbx_and_merge(
             resampled, [45, 35, 25, 12], np.random.RandomState(0),
-            nbr_processes=nbr_processes, chunk_size=50)
+            nbr_processes=nbr_processes)
         all_idx = np.sort(np.concatenate(list(clusters_indices)))
-        np.testing.assert_array_equal(all_idx,
-                                      np.arange(200, dtype=np.uint32))
+        np.testing.assert_array_equal(all_idx, np.arange(n, dtype=np.uint32))
         results.append((centroids, clusters_indices))
+    assert len(results[0][0]) == len(results[1][0])
     np.testing.assert_array_equal(results[0][0]._data, results[1][0]._data)
     np.testing.assert_array_equal(results[0][1]._data, results[1][1]._data)
 
@@ -104,19 +109,25 @@ def test_fast_streamline_search_matches_dipy():
         return ArraySequence(sls)
 
     model, query = make(300), make(2000)
+
+    def key(c):
+        c = c.tocoo()
+        o = np.lexsort((c.data, c.col, c.row))
+        return c.row[o], c.col[o], c.data[o]
+
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         ref = FastStreamlineSearch(model, 5, resampling=12).radius_search(
             query, 4)
-        new = _FastStreamlineSearch(model, 5, resampling=12).radius_search(
-            query, 4)
-    assert ref.nnz > 0
-
-    def key(c):
-        o = np.lexsort((c.data, c.col, c.row))
-        return c.row[o], c.col[o], c.data[o]
-    for a, b in zip(key(ref), key(new)):
-        np.testing.assert_array_equal(a, b)
+        assert ref.nnz > 0
+        # KD-tree candidates (default at 4mm) and brute force in each bin
+        for brute_force_radius in (_FastStreamlineSearch.BRUTE_FORCE_RADIUS,
+                                   0.0):
+            fss = _FastStreamlineSearch(model, 5, resampling=12)
+            fss.BRUTE_FORCE_RADIUS = brute_force_radius
+            new = fss.radius_search(query, 4)
+            for a, b in zip(key(ref), key(new)):
+                np.testing.assert_array_equal(a, b)
 
 
 def test_reconstruct_streamlines_from_memmap_matches_loop():

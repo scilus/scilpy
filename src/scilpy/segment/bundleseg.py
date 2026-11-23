@@ -8,13 +8,13 @@ import warnings
 from dipy.align.streamlinear import (BundleMinDistanceMetric,
                                      StreamlineLinearRegistration)
 from dipy.segment.fss import FastStreamlineSearch, nearest_from_matrix_col
-from dipy.segment.metric import mean_euclidean_distance
 from dipy.tracking.streamlinespeed import set_number_of_points
 from dipy.segment.clustering import qbx_and_merge
 from dipy.tracking.distances import bundles_distances_mdf
 from dipy.tracking.streamline import (select_random_set_of_streamlines,
                                       transform_streamlines)
 from nibabel.streamlines.array_sequence import ArraySequence
+from numba import njit
 import numpy as np
 from scipy.sparse import coo_array, vstack
 
@@ -24,15 +24,132 @@ from scilpy.utils import get_duration
 logger = logging.getLogger('BundleSeg')
 
 
+@njit(cache=True)
+def _mdf_pairs_within(q_slines, ref_slines, ids_s, ids_ref, radius):
+    """
+    For each candidate pair (ids_s[k], ids_ref[k]), the mean Euclidean
+    distance between the two (nb_pts, 3) float32 streamlines, without
+    gathering copies of the streamlines. Same float32 operations and
+    summation order as numpy's dipy.segment.metric.mean_euclidean_distance
+    (pairwise sum for the mean), so the distances are bit-identical.
+    Returns the indices of the pairs with distance < radius and the
+    distances.
+    """
+    n_pairs = len(ids_s)
+    nb_pts = q_slines.shape[1]
+    keep = np.empty(n_pairs, dtype=np.int64)
+    dist = np.empty(n_pairs, dtype=np.float32)
+    v = np.empty(nb_pts, dtype=np.float32)
+    radius32 = np.float32(radius)
+    n_keep = 0
+    for k in range(n_pairs):
+        a = q_slines[ids_s[k]]
+        b = ref_slines[ids_ref[k]]
+        for p in range(nb_pts):
+            dx = np.float32(a[p, 0] - b[p, 0])
+            dy = np.float32(a[p, 1] - b[p, 1])
+            dz = np.float32(a[p, 2] - b[p, 2])
+            v[p] = np.sqrt(np.float32(np.float32(dx * dx + dy * dy)
+                                      + dz * dz))
+        if nb_pts >= 8:
+            # numpy pairwise summation (8 partial sums, then the rest)
+            t = np.float32(np.float32(np.float32(v[0] + v[1])
+                                      + np.float32(v[2] + v[3]))
+                           + np.float32(np.float32(v[4] + v[5])
+                                        + np.float32(v[6] + v[7])))
+            for p in range(8, nb_pts):
+                t = np.float32(t + v[p])
+        else:
+            t = np.float32(0)
+            for p in range(nb_pts):
+                t = np.float32(t + v[p])
+        d = np.float32(t / np.float32(nb_pts))
+        if d < radius32:
+            keep[n_keep] = k
+            dist[n_keep] = d
+            n_keep += 1
+    return keep[:n_keep], dist[:n_keep]
+
+
+@njit(cache=True)
+def _bin_pairs_within(q_slines, ref_slines, q_mpts, ref_mpts, q_ids, ref_ids,
+                      l1_max, radius):
+    """
+    All pairs (q_ids[i], ref_ids[j]) of one bin with mean Euclidean distance
+    < radius. Candidates are first filtered by the L1 distance of their
+    mean-points (<= l1_max, in float64, as dipy's cKDTree query), then
+    refined with the same float32 operations as numpy's
+    mean_euclidean_distance (bit-identical distances).
+    """
+    nb_pts = q_slines.shape[1]
+    n_mdims = q_mpts.shape[1]
+    cap = 1024
+    out_s = np.empty(cap, dtype=np.int64)
+    out_r = np.empty(cap, dtype=np.int64)
+    out_d = np.empty(cap, dtype=np.float32)
+    v = np.empty(nb_pts, dtype=np.float32)
+    radius32 = np.float32(radius)
+    n_out = 0
+    for i in range(len(q_ids)):
+        qi = q_ids[i]
+        a = q_slines[qi]
+        for j in range(len(ref_ids)):
+            rj = ref_ids[j]
+            l1 = 0.0
+            for m in range(n_mdims):
+                l1 += abs(np.float64(q_mpts[qi, m]) - np.float64(ref_mpts[rj, m]))
+            if l1 > l1_max:
+                continue
+            b = ref_slines[rj]
+            for p in range(nb_pts):
+                dx = np.float32(a[p, 0] - b[p, 0])
+                dy = np.float32(a[p, 1] - b[p, 1])
+                dz = np.float32(a[p, 2] - b[p, 2])
+                v[p] = np.sqrt(np.float32(np.float32(dx * dx + dy * dy)
+                                          + dz * dz))
+            if nb_pts >= 8:
+                t = np.float32(np.float32(np.float32(v[0] + v[1])
+                                          + np.float32(v[2] + v[3]))
+                               + np.float32(np.float32(v[4] + v[5])
+                                            + np.float32(v[6] + v[7])))
+                for p in range(8, nb_pts):
+                    t = np.float32(t + v[p])
+            else:
+                t = np.float32(0)
+                for p in range(nb_pts):
+                    t = np.float32(t + v[p])
+            d = np.float32(t / np.float32(nb_pts))
+            if d < radius32:
+                if n_out == cap:
+                    cap *= 2
+                    tmp_s = np.empty(cap, dtype=np.int64)
+                    tmp_r = np.empty(cap, dtype=np.int64)
+                    tmp_d = np.empty(cap, dtype=np.float32)
+                    tmp_s[:n_out] = out_s[:n_out]
+                    tmp_r[:n_out] = out_r[:n_out]
+                    tmp_d[:n_out] = out_d[:n_out]
+                    out_s, out_r, out_d = tmp_s, tmp_r, tmp_d
+                out_s[n_out] = qi
+                out_r[n_out] = rj
+                out_d[n_out] = d
+                n_out += 1
+    return out_s[:n_out], out_r[:n_out], out_d[:n_out]
+
+
 class _FastStreamlineSearch(FastStreamlineSearch):
     """
     dipy's FastStreamlineSearch with the same results, but without one
     Python iteration per streamline: streamlines are resampled in one call
-    and the candidate pairs of each bin are refined with one vectorized
-    distance computation (same float32 operations, same pairs).
+    and the candidate pairs of each bin are refined by a numba kernel
+    (same float32 operations, same pairs).
     """
 
-    _MAX_PAIRS = 200000  # Refine candidate pairs by blocks (RAM)
+    # Radius (mm) from which candidate pairs are found by brute force in
+    # each bin rather than with the cKDTree (Python lists of candidates).
+    BRUTE_FORCE_RADIUS = 8.0
+
+    def _brute_force(self, radius):
+        return radius >= self.BRUTE_FORCE_RADIUS
 
     def _resample(self, streamlines):
         s = np.zeros([len(streamlines), self.resampling, 3],
@@ -63,6 +180,9 @@ class _FastStreamlineSearch(FastStreamlineSearch):
         q_nb_slines = len(q_slines)
         q_baryc = self._slines_barycenters(q_slines)
         u_bin, binned_slines_ids = self._barycenters_binning(q_baryc)
+        q_mpts = self._slines_mean_points(q_slines)
+        if getattr(self, 'ref_mpts', None) is None:
+            self.ref_mpts = self._slines_mean_points(self.ref_slines)
         l1_sum_dist = 1.73205081 * radius * self.nb_mpts
 
         list_id, list_id_ref, list_dist = [], [], []
@@ -71,27 +191,30 @@ class _FastStreamlineSearch(FastStreamlineSearch):
                 continue
             slines_id_ref, ref_tree = self.bin_dict[bin_id]
             slines_id = binned_slines_ids[i]
-            mpts = self._slines_mean_points(q_slines[slines_id])
-            res = ref_tree.query_ball_point(mpts, l1_sum_dist, p=1)
-
-            counts = np.fromiter(map(len, res), dtype=np.intp,
-                                 count=len(res))
-            total = int(counts.sum())
-            if total == 0:
-                continue
-            ref_local = np.fromiter(chain.from_iterable(res), dtype=np.intp,
-                                    count=total)
-            ids_s = np.repeat(slines_id, counts)
-            ids_ref = slines_id_ref[ref_local]
-            for start in range(0, total, self._MAX_PAIRS):
-                end = start + self._MAX_PAIRS
-                d = mean_euclidean_distance(
-                    q_slines[ids_s[start:end]],
-                    self.ref_slines[ids_ref[start:end]])
-                in_dist_max = d < radius
-                list_id.append(ids_s[start:end][in_dist_max])
-                list_id_ref.append(ids_ref[start:end][in_dist_max])
-                list_dist.append(d[in_dist_max])
+            if self._brute_force(radius):
+                ids_s, ids_ref, d = _bin_pairs_within(
+                    q_slines, self.ref_slines, q_mpts, self.ref_mpts,
+                    np.asarray(slines_id, dtype=np.int64),
+                    np.asarray(slines_id_ref, dtype=np.int64),
+                    l1_sum_dist, radius)
+            else:
+                res = ref_tree.query_ball_point(q_mpts[slines_id],
+                                                l1_sum_dist, p=1)
+                counts = np.fromiter(map(len, res), dtype=np.intp,
+                                     count=len(res))
+                total = int(counts.sum())
+                if total == 0:
+                    continue
+                ref_local = np.fromiter(chain.from_iterable(res),
+                                        dtype=np.intp, count=total)
+                ids_s = np.repeat(slines_id, counts)
+                ids_ref = slines_id_ref[ref_local]
+                keep, d = _mdf_pairs_within(q_slines, self.ref_slines, ids_s,
+                                            ids_ref, radius)
+                ids_s, ids_ref = ids_s[keep], ids_ref[keep]
+            list_id.append(ids_s)
+            list_id_ref.append(ids_ref)
+            list_dist.append(d)
 
         if len(list_id) > 0:
             ids_in = np.hstack(list_id)

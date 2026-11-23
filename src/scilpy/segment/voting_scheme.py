@@ -23,7 +23,6 @@ import numpy as np
 from scilpy.io.streamlines import streamlines_to_memmap
 from scilpy.segment.bundleseg import BundleSeg
 from scilpy.utils import get_duration
-from scilpy.utils.dipy_hotpath import DIPY_BUNDLESEG, undecorated_dipy
 
 logger = logging.getLogger("BundleSeg")
 
@@ -41,7 +40,6 @@ MCT, TCT = 4, 12
 QBX_CHUNK_SIZE = 100000
 
 _SHARED_RESAMPLED = None
-_SHARED_BSG = None
 
 
 def _can_fork():
@@ -129,7 +127,7 @@ def _qbx_chunk_worker(args):
 
 
 def _fast_qbx_and_merge(resampled, thresholds, rng, nbr_processes=1,
-                        chunk_size=QBX_CHUNK_SIZE):
+                        chunk_size=None):
     """
     Run QuickBundlesX + merge on pre-resampled (N, nb_pts, 3) float32
     streamlines.
@@ -142,6 +140,8 @@ def _fast_qbx_and_merge(resampled, thresholds, rng, nbr_processes=1,
     nbr_processes.
     """
     global _SHARED_RESAMPLED
+    if chunk_size is None:
+        chunk_size = QBX_CHUNK_SIZE
     n = len(resampled)
     n_chunks = max(1, int(np.ceil(n / chunk_size)))
     if n_chunks > 1:
@@ -464,7 +464,6 @@ class VotingScheme(object):
         seed : int
             Seed for the RandomState.
         """
-        global _SHARED_BSG
         # Load the subject tractogram without copying when there is one file
         load_timer = time()
         reference = input_tractograms_path[0] if reference is None else reference
@@ -499,9 +498,8 @@ class VotingScheme(object):
         thresholds = [45, 35, 25, TCT]
         rng = np.random.RandomState(seed)
         with warnings.catch_warnings(record=True) as _:
-            with undecorated_dipy(DIPY_BUNDLESEG):
-                centroids, clusters_indices = _fast_qbx_and_merge(
-                    resampled, thresholds, rng, nbr_processes=nbr_processes)
+            centroids, clusters_indices = _fast_qbx_and_merge(
+                resampled, thresholds, rng, nbr_processes=nbr_processes)
         del resampled
         gc.collect()
 
@@ -516,33 +514,15 @@ class VotingScheme(object):
         # order of the tasks nor on which worker runs them.
         rng_state = rng.get_state()
 
-        use_fork = nbr_processes > 1 and _can_fork()
-        with undecorated_dipy(DIPY_BUNDLESEG, carriers=[bsg]):
-            if nbr_processes == 1:
-                tasks = list(zip(repeat(bsg), model_bundles_dict.keys(),
-                                 model_bundles_dict.values(),
-                                 repeat(bundle_names), repeat(rng_state)))
-                all_recognized_dict = [single_recognize(t) for t in tasks]
-            elif use_fork:
-                _SHARED_BSG = bsg
-                try:
-                    tasks = list(zip(repeat(None), model_bundles_dict.keys(),
-                                     model_bundles_dict.values(),
-                                     repeat(bundle_names),
-                                     repeat(rng_state)))
-                    ctx = multiprocessing.get_context('fork')
-                    with ctx.Pool(nbr_processes) as pool:
-                        all_recognized_dict = list(pool.imap(
-                            single_recognize, tasks))
-                finally:
-                    _SHARED_BSG = None
-            else:
-                tasks = list(zip(repeat(bsg), model_bundles_dict.keys(),
-                                 model_bundles_dict.values(),
-                                 repeat(bundle_names), repeat(rng_state)))
-                with multiprocessing.Pool(nbr_processes) as pool:
-                    all_recognized_dict = list(pool.imap(
-                        single_recognize, tasks))
+        tasks = list(zip(repeat(bsg), model_bundles_dict.keys(),
+                         model_bundles_dict.values(),
+                         repeat(bundle_names), repeat(rng_state)))
+        if nbr_processes == 1:
+            all_recognized_dict = [single_recognize(t) for t in tasks]
+        else:
+            with multiprocessing.Pool(nbr_processes) as pool:
+                all_recognized_dict = list(pool.imap(single_recognize,
+                                                     tasks))
         del bsg, clusters_indices, centroids
 
         logger.info(f"BundleSeg took {get_duration(total_timer)} sec. for "
@@ -636,7 +616,7 @@ def single_recognize(args):
         recognized_scores : (numpy.ndarray)
             Scores of the recognized streamlines.
     """
-    bsg = args[0] if args[0] is not None else _SHARED_BSG
+    bsg = args[0]
     model_filepath = args[1]
     bundle_pruning_thr = args[2]
     bundle_names = args[3]
