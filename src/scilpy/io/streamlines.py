@@ -360,15 +360,34 @@ def reconstruct_streamlines(data, offsets, lengths, indices=None):
         List of streamlines.
     """
 
-    if data.ndim == 2:
-        data = np.array(data).flatten()
+    if not isinstance(data, np.ndarray):
+        # e.g. h5py datasets: read each streamline separately (low RAM).
+        if data.ndim == 2:
+            data = np.array(data).flatten()
+        if indices is None:
+            indices = np.arange(len(offsets))
+        streamlines = []
+        for i in indices:
+            streamline = data[offsets[i]*3:offsets[i]*3 + lengths[i]*3]
+            streamlines.append(streamline.reshape((lengths[i], 3)))
+        return ArraySequence(streamlines)
 
-    if indices is None:
-        indices = np.arange(len(offsets))
-
-    streamlines = []
-    for i in indices:
-        streamline = data[offsets[i]*3:offsets[i]*3 + lengths[i]*3]
-        streamlines.append(streamline.reshape((lengths[i], 3)))
-
-    return ArraySequence(streamlines)
+    # Vectorized gather (numpy arrays and memmaps): reads only the selected
+    # points, without one Python iteration per streamline.
+    offsets = np.asarray(offsets, dtype=np.int64)
+    lengths = np.asarray(lengths, dtype=np.int64)
+    if indices is not None:
+        indices = np.asarray(indices, dtype=np.int64).reshape(-1)
+        offsets = offsets[indices]
+        lengths = lengths[indices]
+    streamlines = ArraySequence()
+    if len(lengths) == 0:
+        return streamlines
+    new_offsets = np.zeros(len(lengths), dtype=np.int64)
+    np.cumsum(lengths[:-1], out=new_offsets[1:])
+    points = np.repeat(offsets - new_offsets, lengths)
+    points += np.arange(len(points), dtype=np.int64)
+    streamlines._data = np.asarray(data.reshape((-1, 3))[points])
+    streamlines._offsets = new_offsets
+    streamlines._lengths = lengths
+    return streamlines

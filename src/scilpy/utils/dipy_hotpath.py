@@ -76,6 +76,19 @@ DIPY_BUNDLESEG = DIPY_CLUSTERING + (
     'dipy.segment.fss:FastStreamlineSearch.__init__',
     'dipy.segment.fss:FastStreamlineSearch.radius_search',
     'dipy.segment.fss:nearest_from_matrix_col',
+    # Same functions, as bound by 'from ... import' in the calling modules
+    # (patching the defining module does not change these names).
+    'dipy.align.streamlinear:transform_streamlines',
+    'dipy.align.streamlinear:select_random_set_of_streamlines',
+    'dipy.align.streamlinear:qbx_and_merge',
+    'dipy.align.streamlinear:compose_matrix',
+    'dipy.align.streamlinear:decompose_matrix44',
+    'scilpy.segment.bundleseg:transform_streamlines',
+    'scilpy.segment.bundleseg:select_random_set_of_streamlines',
+    'scilpy.segment.bundleseg:qbx_and_merge',
+    'scilpy.segment.bundleseg:bundles_distances_mdf',
+    'scilpy.segment.bundleseg:nearest_from_matrix_col',
+    'scilpy.segment.voting_scheme:transform_streamlines',
 )
 
 _TOKEN_ATTR = '_scilpy_undecorated_dipy'

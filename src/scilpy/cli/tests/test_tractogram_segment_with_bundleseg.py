@@ -67,3 +67,29 @@ def test_execution_bundles_metadata_multiple_format(script_runner, monkeypatch):
                             '--save_empty', '-v', 'WARNING',
                             '--out_dir', 'multiple/'])
     assert ret.success
+
+
+def test_execution_bundles_same_result_any_processes(script_runner,
+                                                     monkeypatch):
+    monkeypatch.chdir(os.path.expanduser(tmp_dir.name))
+    in_tractogram = os.path.join(SCILPY_HOME, 'bundles',
+                                 'bundle_all_1mm.trk')
+    in_models = os.path.join(SCILPY_HOME, 'bundles', 'fibercup_atlas')
+    in_aff = os.path.join(SCILPY_HOME, 'bundles', 'affine.txt')
+
+    tmp_config = {'bundle_{}.trk'.format(i): 4 for i in range(1, 6)}
+    with open('config.json', 'w') as outfile:
+        json.dump(tmp_config, outfile)
+
+    results = []
+    for nbr_processes in ['1', '2']:
+        out_dir = 'seed_p{}/'.format(nbr_processes)
+        ret = script_runner.run(['scil_tractogram_segment_with_bundleseg',
+                                 in_tractogram, 'config.json', in_models,
+                                 in_aff, '--inverse', '--seed', '1',
+                                 '--processes', nbr_processes,
+                                 '-v', 'WARNING', '--out_dir', out_dir])
+        assert ret.success
+        with open(os.path.join(out_dir, 'results.json')) as f:
+            results.append(json.load(f))
+    assert results[0] == results[1]

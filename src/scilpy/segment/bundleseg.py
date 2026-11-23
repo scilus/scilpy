@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+from itertools import chain
 import logging
 from time import time
 import warnings
@@ -7,18 +8,103 @@ import warnings
 from dipy.align.streamlinear import (BundleMinDistanceMetric,
                                      StreamlineLinearRegistration)
 from dipy.segment.fss import FastStreamlineSearch, nearest_from_matrix_col
+from dipy.segment.metric import mean_euclidean_distance
+from dipy.tracking.streamlinespeed import set_number_of_points
 from dipy.segment.clustering import qbx_and_merge
 from dipy.tracking.distances import bundles_distances_mdf
 from dipy.tracking.streamline import (select_random_set_of_streamlines,
                                       transform_streamlines)
 from nibabel.streamlines.array_sequence import ArraySequence
 import numpy as np
-from scipy.sparse import vstack
+from scipy.sparse import coo_array, vstack
 
 from scilpy.io.streamlines import reconstruct_streamlines_from_memmap
 from scilpy.utils import get_duration
 
 logger = logging.getLogger('BundleSeg')
+
+
+class _FastStreamlineSearch(FastStreamlineSearch):
+    """
+    dipy's FastStreamlineSearch with the same results, but without one
+    Python iteration per streamline: streamlines are resampled in one call
+    and the candidate pairs of each bin are refined with one vectorized
+    distance computation (same float32 operations, same pairs).
+    """
+
+    _MAX_PAIRS = 200000  # Refine candidate pairs by blocks (RAM)
+
+    def _resample(self, streamlines):
+        s = np.zeros([len(streamlines), self.resampling, 3],
+                     dtype=np.float32)
+        if len(streamlines) == 0:
+            return s
+        if not isinstance(streamlines, ArraySequence):
+            streamlines = ArraySequence(streamlines)
+        lengths = np.asarray(streamlines._lengths)
+        long_ids = np.flatnonzero(lengths >= 2)
+        if len(long_ids):
+            subset = streamlines[long_ids] if len(long_ids) < len(lengths) \
+                else streamlines
+            subset = subset.copy()
+            subset._data = subset._data.astype(np.float32, copy=False)
+            s[long_ids] = np.asarray(
+                set_number_of_points(subset, nb_points=self.resampling))
+        for i in np.flatnonzero(lengths < 2):
+            s[i] = streamlines[i]
+        return s
+
+    def radius_search(self, streamlines, radius, use_negative=True):
+        if radius > self.max_radius:
+            raise ValueError("radius should be smaller or equal to the given"
+                             "\n 'max_radius' in FastStreamlineSearch init")
+
+        q_slines = self._resample(streamlines)
+        q_nb_slines = len(q_slines)
+        q_baryc = self._slines_barycenters(q_slines)
+        u_bin, binned_slines_ids = self._barycenters_binning(q_baryc)
+        l1_sum_dist = 1.73205081 * radius * self.nb_mpts
+
+        list_id, list_id_ref, list_dist = [], [], []
+        for i, bin_id in enumerate(u_bin):
+            if bin_id not in self.bin_dict:
+                continue
+            slines_id_ref, ref_tree = self.bin_dict[bin_id]
+            slines_id = binned_slines_ids[i]
+            mpts = self._slines_mean_points(q_slines[slines_id])
+            res = ref_tree.query_ball_point(mpts, l1_sum_dist, p=1)
+
+            counts = np.fromiter(map(len, res), dtype=np.intp,
+                                 count=len(res))
+            total = int(counts.sum())
+            if total == 0:
+                continue
+            ref_local = np.fromiter(chain.from_iterable(res), dtype=np.intp,
+                                    count=total)
+            ids_s = np.repeat(slines_id, counts)
+            ids_ref = slines_id_ref[ref_local]
+            for start in range(0, total, self._MAX_PAIRS):
+                end = start + self._MAX_PAIRS
+                d = mean_euclidean_distance(
+                    q_slines[ids_s[start:end]],
+                    self.ref_slines[ids_ref[start:end]])
+                in_dist_max = d < radius
+                list_id.append(ids_s[start:end][in_dist_max])
+                list_id_ref.append(ids_ref[start:end][in_dist_max])
+                list_dist.append(d[in_dist_max])
+
+        if len(list_id) > 0:
+            ids_in = np.hstack(list_id)
+            ids_ref = np.hstack(list_id_ref)
+            dist = np.hstack(list_dist)
+            if self.bidirectional:
+                flipped = ids_ref >= self.ref_nb_slines
+                ids_ref[flipped] -= self.ref_nb_slines
+                if use_negative:
+                    dist[flipped] *= -1.0
+            return coo_array((dist, (ids_in, ids_ref)),
+                             shape=(q_nb_slines, self.ref_nb_slines))
+        return coo_array((q_nb_slines, self.ref_nb_slines))
 
 
 class BundleSeg(object):
@@ -276,10 +362,10 @@ class BundleSeg(object):
         # Typically the neighbors is bigger than the model, so we flip the
         # FSS to be more memory efficient
         with warnings.catch_warnings(record=True) as _:
-            fss = FastStreamlineSearch(self.model_streamlines,
-                                       pruning_thr, resampling=12)
+            fss = _FastStreamlineSearch(self.model_streamlines,
+                                        pruning_thr, resampling=12)
 
-            CHUNK_SIZE = 1000
+            CHUNK_SIZE = 10000
             dist_mat_list = []
             for chuck_id in range(0, len(neighb_streamlines), CHUNK_SIZE):
                 tmp_dist_mat = fss.radius_search(

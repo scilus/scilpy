@@ -32,3 +32,16 @@ def test_restored_on_error():
     except RuntimeError:
         pass
     assert shm.normalize_data is before
+
+
+def test_names_bound_by_from_import_are_unwrapped():
+    import dipy.align.streamlinear as streamlinear
+    import scilpy.segment.bundleseg as bundleseg
+    from scilpy.utils.dipy_hotpath import DIPY_BUNDLESEG
+    before = bundleseg.transform_streamlines
+    with undecorated_dipy(DIPY_BUNDLESEG):
+        for module in (bundleseg, streamlinear):
+            assert not is_keyword_warning_wrapper(
+                module.transform_streamlines)
+            assert not is_keyword_warning_wrapper(module.qbx_and_merge)
+    assert bundleseg.transform_streamlines is before
