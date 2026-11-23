@@ -6,7 +6,6 @@ import json
 import logging
 import multiprocessing
 import os
-import sys
 from time import time
 import warnings
 
@@ -32,21 +31,6 @@ global MCT, TCT
 MCT, TCT = 4, 12
 # TCT means Tractogram Clustering Threshold (mm)
 # MCT means Model Clustering Threshold (mm)
-
-# Tractograms larger than this are clustered by chunks of (at most) this
-# many streamlines, then the chunk centroids are merged. The number of chunks
-# only depends on the tractogram size (not on the number of processes), so a
-# given seed gives the same clusters for any --processes value.
-QBX_CHUNK_SIZE = 100000
-
-_SHARED_RESAMPLED = None
-
-
-def _can_fork():
-    """Fork start method, only where it is the safe default (Linux).
-    On macOS fork is available but unsafe (Accelerate BLAS, ObjC runtime)."""
-    return (sys.platform.startswith('linux')
-            and 'fork' in multiprocessing.get_all_start_methods())
 
 
 @njit(cache=True)
@@ -111,75 +95,19 @@ def _resample_streamlines_numba(data, offsets, lengths, nb_pts):
     return out
 
 
-def _qbx_chunk_worker(args):
-    start, end, thresholds, chunk_seed, chunk = args
-    if chunk is None:
-        chunk = _SHARED_RESAMPLED[start:end]
-    rng = np.random.RandomState(chunk_seed)
-    ordering = rng.permutation(len(chunk))
-    qbx = QuickBundlesX(thresholds, metric=AveragePointwiseEuclideanMetric())
-    cm = qbx.cluster(chunk, ordering=ordering).get_clusters(len(thresholds))
-    return (
-        [c.centroid.astype(np.float32) for c in cm],
-        [np.asarray(c.indices, dtype=np.uint32) + np.uint32(start)
-         for c in cm],
-    )
-
-
-def _fast_qbx_and_merge(resampled, thresholds, rng, nbr_processes=1,
-                        chunk_size=None):
+def _fast_qbx_and_merge(resampled, thresholds, rng):
     """
-    Run QuickBundlesX + merge on pre-resampled (N, nb_pts, 3) float32
-    streamlines.
-
-    Up to chunk_size streamlines, this is dipy's qbx_and_merge (same RNG
-    draws, same result). Above, the streamlines are split in
-    ceil(N / chunk_size) chunks clustered independently (in parallel when
-    nbr_processes > 1), and the chunk centroids are merged. The chunks and
-    their seeds only depend on N and rng, so the result does not depend on
-    nbr_processes.
+    dipy's qbx_and_merge on pre-resampled (N, nb_pts, 3) float32
+    streamlines (same RNG draws, so the same clusters for a given seed), so
+    the full-resolution streamlines can be freed before clustering.
     """
-    global _SHARED_RESAMPLED
-    if chunk_size is None:
-        chunk_size = QBX_CHUNK_SIZE
     n = len(resampled)
-    n_chunks = max(1, int(np.ceil(n / chunk_size)))
-    if n_chunks > 1:
-        splits = np.linspace(0, n, n_chunks + 1, dtype=np.int64)
-        seeds = rng.randint(0, 2**31 - 1, size=n_chunks)
-        nbr_processes = min(nbr_processes, n_chunks)
-        use_fork = nbr_processes > 1 and _can_fork()
-        # With fork, workers read the chunks from the inherited global.
-        tasks = [(int(splits[i]), int(splits[i + 1]), thresholds,
-                  int(seeds[i]),
-                  None if use_fork or nbr_processes == 1
-                  else resampled[splits[i]:splits[i + 1]])
-                 for i in range(n_chunks)]
-        _SHARED_RESAMPLED = resampled
-        try:
-            if nbr_processes == 1:
-                chunk_results = [_qbx_chunk_worker(t) for t in tasks]
-            else:
-                ctx = multiprocessing.get_context('fork' if use_fork
-                                                  else None)
-                with ctx.Pool(nbr_processes) as pool:
-                    chunk_results = pool.map(_qbx_chunk_worker, tasks,
-                                             chunksize=1)
-        finally:
-            _SHARED_RESAMPLED = None
-        all_centroids = []
-        all_indices = []
-        for cents, inds in chunk_results:
-            all_centroids.extend(cents)
-            all_indices.extend(inds)
-    else:
-        ordering = rng.choice(n, n, replace=False)
-        qbx = QuickBundlesX(thresholds,
-                            metric=AveragePointwiseEuclideanMetric())
-        cm = qbx.cluster(resampled, ordering=ordering).get_clusters(
-            len(thresholds))
-        all_centroids = [c.centroid.astype(np.float32) for c in cm]
-        all_indices = [np.asarray(c.indices, dtype=np.uint32) for c in cm]
+    ordering = rng.choice(n, n, replace=False)
+    qbx = QuickBundlesX(thresholds, metric=AveragePointwiseEuclideanMetric())
+    cm = qbx.cluster(resampled, ordering=ordering).get_clusters(
+        len(thresholds))
+    all_centroids = [c.centroid.astype(np.float32) for c in cm]
+    all_indices = [np.asarray(c.indices, dtype=np.uint32) for c in cm]
 
     qbx_merge = QuickBundlesX([thresholds[-1]],
                               metric=AveragePointwiseEuclideanMetric())
@@ -499,7 +427,7 @@ class VotingScheme(object):
         rng = np.random.RandomState(seed)
         with warnings.catch_warnings(record=True) as _:
             centroids, clusters_indices = _fast_qbx_and_merge(
-                resampled, thresholds, rng, nbr_processes=nbr_processes)
+                resampled, thresholds, rng)
         del resampled
         gc.collect()
 

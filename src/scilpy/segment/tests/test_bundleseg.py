@@ -49,7 +49,7 @@ def test_fast_qbx_and_merge_partition():
         for i in range(60)
     ])
     centroids, clusters_indices = _fast_qbx_and_merge(
-        resampled, [45, 35, 25, 12], np.random.RandomState(0), nbr_processes=1)
+        resampled, [45, 35, 25, 12], np.random.RandomState(0))
     assert len(centroids) == len(clusters_indices)
     assert len(centroids) >= 3
     all_idx = np.sort(np.concatenate(list(clusters_indices)))
@@ -65,30 +65,26 @@ def test_resample_streamlines_numba_empty_streamline():
         _resample_streamlines_numba(data, offsets, lengths, 12)
 
 
-def test_fast_qbx_and_merge_chunks_independent_of_processes(monkeypatch):
-    # Same seed, same clusters for any number of processes (the chunks only
-    # depend on the number of streamlines).
-    import scilpy.segment.voting_scheme as voting_scheme
-    monkeypatch.setattr(voting_scheme, 'QBX_CHUNK_SIZE', 20000,
-                        raising=False)
+def test_fast_qbx_and_merge_matches_dipy():
+    # Same seed: same clusters as dipy's qbx_and_merge (used by master).
+    from dipy.segment.clustering import qbx_and_merge
     rng = np.random.default_rng(2)
-    n = 60000
     base = np.linspace(0, 20, 12)[:, None] * np.array([[1.0, 0.0, 0.0]])
-    resampled = (base[None] + rng.normal(scale=0.5, size=(n, 12, 3))
-                 + np.array([0.0, 30.0, 0.0]) * (np.arange(n) % 4)[:, None,
-                                                                   None])
-    resampled = resampled.astype(np.float32)
-    results = []
-    for nbr_processes in (1, 3):
-        centroids, clusters_indices = _fast_qbx_and_merge(
-            resampled, [45, 35, 25, 12], np.random.RandomState(0),
-            nbr_processes=nbr_processes)
-        all_idx = np.sort(np.concatenate(list(clusters_indices)))
-        np.testing.assert_array_equal(all_idx, np.arange(n, dtype=np.uint32))
-        results.append((centroids, clusters_indices))
-    assert len(results[0][0]) == len(results[1][0])
-    np.testing.assert_array_equal(results[0][0]._data, results[1][0]._data)
-    np.testing.assert_array_equal(results[0][1]._data, results[1][1]._data)
+    sls = ArraySequence([
+        (base + rng.normal(scale=0.5, size=(12, 3))
+         + np.array([0.0, 30.0 * (i % 4), 15.0 * (i % 3)])).astype(
+            np.float32) for i in range(600)])
+    thresholds = [45, 35, 25, 12]
+    ref = qbx_and_merge(sls, thresholds, nb_pts=12,
+                        rng=np.random.RandomState(0), verbose=False)
+    resampled = _resample_streamlines_numba(sls._data, sls._offsets,
+                                            sls._lengths, 12)
+    centroids, clusters_indices = _fast_qbx_and_merge(
+        resampled, thresholds, np.random.RandomState(0))
+    assert len(centroids) == len(ref.centroids)
+    for cluster, indices in zip(ref.clusters, clusters_indices):
+        np.testing.assert_array_equal(np.sort(cluster.indices),
+                                      np.sort(indices))
 
 
 def test_fast_streamline_search_matches_dipy():
