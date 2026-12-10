@@ -10,5 +10,7 @@ RUN apt update && apt install -y \
         wget \
     && rm -rf /var/lib/apt/lists/*
 
+RUN chmod -R a+rwX /opt/venvs/scilpy
+
 USER scilus
 ENV PATH=/home/scilus/.local/bin:$PATH
