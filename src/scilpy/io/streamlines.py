@@ -83,7 +83,7 @@ def load_tractogram_with_reference(parser, args, filepath, arg_name=None):
         if (is_argument_set(args, 'reference') or
                 arg_name and args.__getattribute__(arg_name + '_ref')):
             logging.debug('Reference is discarded for this file format '
-                            '{}.'.format(filepath))
+                          '{}.'.format(filepath))
         sft = load_tractogram(filepath, 'same',
                               bbox_valid_check=bbox_check)
 

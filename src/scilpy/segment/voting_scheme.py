@@ -315,6 +315,8 @@ class VotingScheme(object):
             # bundle goes through remove_invalid_streamlines anyway.
             sft = load_tractogram(in_tractogram, reference,
                                   bbox_valid_check=False)
+            if self.ignore_metadata:
+                sft = StatefulTractogram.from_sft(sft.streamlines, sft)
             curr_sft_len = len(sft)
             for bundle_id in range(len(bundle_names)):
                 # All models of the same bundle have the same basename
@@ -339,7 +341,8 @@ class VotingScheme(object):
 
                 if single_input:
                     if len(new_sft) > 0 or self.save_empty:
-                        new_sft.remove_invalid_streamlines()
+                        _remove_invalid_and_update_results(
+                            new_sft, basename, results_dict)
                         save_tractogram(new_sft, os.path.join(
                             self.output_directory, basename + extension))
                     del new_sft
@@ -369,7 +372,8 @@ class VotingScheme(object):
         for basename in results_sft:
             sft = results_sft[basename]
             if len(sft) > 0 or self.save_empty:
-                sft.remove_invalid_streamlines()
+                _remove_invalid_and_update_results(
+                    sft, basename, results_dict)
                 save_tractogram(sft, os.path.join(self.output_directory,
                                                   basename + extension))
 
@@ -571,3 +575,16 @@ def single_recognize(args):
 
     bundle_id = bundle_names.index(shorter_tag+ext)
     return bundle_id, recognized_indices, recognized_scores
+
+
+def _remove_invalid_and_update_results(sft, basename, results_dict):
+    """Remove invalid streamlines from sft and drop them from results_dict."""
+    if len(sft) == 0:
+        return
+    removed, kept = sft.remove_invalid_streamlines()
+    if removed:
+        logger.warning(f"Removed {len(removed)} invalid streamlines from "
+                       f"{basename}.")
+        entry = results_dict[basename]
+        entry["indices"] = [entry["indices"][i] for i in kept]
+        entry["scores"] = [entry["scores"][i] for i in kept]

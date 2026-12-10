@@ -145,12 +145,18 @@ class _FastStreamlineSearch(FastStreamlineSearch):
     (same float32 operations, same pairs).
     """
 
-    # Radius (mm) from which candidate pairs are found by brute force in
-    # each bin rather than with the cKDTree (Python lists of candidates).
-    BRUTE_FORCE_RADIUS = 8.0
+    # Max (n_query * n_ref) pairs in a bin for which brute-force L1+MDF
+    # refinement in numba is used instead of cKDTree.query_ball_point.
+    BRUTE_FORCE_MAX_PAIRS = 50000
 
-    def _brute_force(self, radius):
-        return radius >= self.BRUTE_FORCE_RADIUS
+    _REQUIRED_DIPY_ATTRS = (
+        'ref_slines', 'ref_nb_slines', 'bin_dict', 'nb_mpts',
+        'bidirectional', 'max_radius', 'resampling',
+        '_slines_mean_points', '_barycenters_binning', '_slines_barycenters',
+    )
+
+    def _brute_force(self, n_query, n_ref):
+        return n_query * n_ref <= self.BRUTE_FORCE_MAX_PAIRS
 
     def _resample(self, streamlines):
         s = np.zeros([len(streamlines), self.resampling, 3],
@@ -173,6 +179,9 @@ class _FastStreamlineSearch(FastStreamlineSearch):
         return s
 
     def radius_search(self, streamlines, radius, use_negative=True):
+        if not all(hasattr(self, attr) for attr in self._REQUIRED_DIPY_ATTRS):
+            return super().radius_search(streamlines, radius,
+                                         use_negative=use_negative)
         if radius > self.max_radius:
             raise ValueError("radius should be smaller or equal to the given"
                              "\n 'max_radius' in FastStreamlineSearch init")
@@ -192,7 +201,7 @@ class _FastStreamlineSearch(FastStreamlineSearch):
                 continue
             slines_id_ref, ref_tree = self.bin_dict[bin_id]
             slines_id = binned_slines_ids[i]
-            if self._brute_force(radius):
+            if self._brute_force(len(slines_id), len(slines_id_ref)):
                 ids_s, ids_ref, d = _bin_pairs_within(
                     q_slines, self.ref_slines, q_mpts, self.ref_mpts,
                     np.asarray(slines_id, dtype=np.int64),

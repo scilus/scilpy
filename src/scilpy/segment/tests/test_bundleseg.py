@@ -1,14 +1,6 @@
 # -*- coding: utf-8 -*-
-import numpy as np
-import pytest
-from dipy.tracking.streamlinespeed import set_number_of_points
-from nibabel.streamlines.array_sequence import ArraySequence
-
-from scilpy.segment.voting_scheme import (_fast_qbx_and_merge,
-                                          _resample_streamlines_numba)
-
-
 from dipy.segment.clustering import qbx_and_merge
+from dipy.tracking.streamlinespeed import set_number_of_points
 from nibabel.streamlines.array_sequence import ArraySequence
 import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
@@ -16,6 +8,8 @@ import pytest
 
 from scilpy.io.streamlines import streamlines_to_memmap
 from scilpy.segment.bundleseg import BundleSeg
+from scilpy.segment.voting_scheme import (_fast_qbx_and_merge,
+                                          _resample_streamlines_numba)
 
 
 NB_STREAMLINES = 50
@@ -226,11 +220,10 @@ def test_fast_streamline_search_matches_dipy():
         ref = FastStreamlineSearch(model, 5, resampling=12).radius_search(
             query, 4)
         assert ref.nnz > 0
-        # KD-tree candidates (default at 4mm) and brute force in each bin
-        for brute_force_radius in (_FastStreamlineSearch.BRUTE_FORCE_RADIUS,
-                                   0.0):
+        # KD-tree candidates (0) and brute force in each bin (10**9)
+        for max_pairs in (10**9, 0):
             fss = _FastStreamlineSearch(model, 5, resampling=12)
-            fss.BRUTE_FORCE_RADIUS = brute_force_radius
+            fss.BRUTE_FORCE_MAX_PAIRS = max_pairs
             new = fss.radius_search(query, 4)
             for a, b in zip(key(ref), key(new)):
                 np.testing.assert_array_equal(a, b)
