@@ -435,8 +435,8 @@ class VotingScheme(object):
                     f"{get_duration(cluster_timer)}sec. gave "
                     f"{len(centroids)} centroids")
 
-        bsg = BundleSeg(tmp_memmap_filenames, self.transformation,
-                        clusters_indices, centroids, rng=rng)
+        bsg = BundleSeg(tmp_memmap_filenames, clusters_indices, centroids,
+                        rng=rng)
         # Every model starts from the same RNG state (as when each task got
         # its own pickled copy of bsg), so the result does not depend on the
         # order of the tasks nor on which worker runs them.
@@ -444,7 +444,8 @@ class VotingScheme(object):
 
         tasks = list(zip(repeat(bsg), model_bundles_dict.keys(),
                          model_bundles_dict.values(),
-                         repeat(bundle_names), repeat(rng_state)))
+                         repeat(bundle_names), repeat(self.transformation),
+                         repeat(rng_state)))
         if nbr_processes == 1:
             all_recognized_dict = [single_recognize(t) for t in tasks]
         else:
@@ -505,38 +506,29 @@ class VotingScheme(object):
                     f"{get_duration(save_timer)} sec.")
 
 
-def single_recognize_parallel(args):
-    """Wrapper function to multiprocess recobundles execution."""
-    rbx = args[0]
-    model_filepath = args[1]
-    bundle_pruning_thr, model_bundle = args[2]
-    bundle_names = args[3]
-    return single_recognize(rbx, model_filepath, model_bundle,
-                            bundle_pruning_thr, bundle_names)
-
-
 def single_recognize(args):
     """
     Recobundle for a single bundle.
 
     Parameters
     ----------
-    bsg : Object
-        Initialize BundleSeg object with QBx ClusterMap as values
-    model_filepath : str
-        Path to the model bundle file
-    model_bundle: ArraySequence
-        Model bundle.
-    bundle_pruning_thr : float
-        Threshold for pruning the model bundle
-    bundle_names : list
-        List of string with bundle names for models (to get bundle_id)
-    rng_state : tuple, optional
-        State given to bsg.rng before the recognition (same for all models).
+    args : tuple
+        bsg : BundleSeg
+            BundleSeg object initialized with the tractogram clusters.
+        model_filepath : str
+            Path to the model bundle file
+        bundle_pruning_thr : float
+            Threshold for pruning the model bundle
+        bundle_names : list
+            List of string with bundle names for models (to get bundle_id)
+        transformation : numpy.ndarray
+            Transformation (4x4) bringing the model into subject space.
+        rng_state : tuple, optional
+            State given to bsg.rng before the recognition (same for all models).
 
     Returns
     -------
-    transf_neighbor : tuple
+    results : tuple
         bundle_id : (int)
             Unique value to each bundle to identify them.
         recognized_indices : (numpy.ndarray)
@@ -548,13 +540,13 @@ def single_recognize(args):
     model_filepath = args[1]
     bundle_pruning_thr = args[2]
     bundle_names = args[3]
-    if len(args) > 4 and args[4] is not None:
+    transformation = args[4]
+    if len(args) > 5 and args[5] is not None:
         bsg.rng = np.random.RandomState()
-        bsg.rng.set_state(args[4])
+        bsg.rng.set_state(args[5])
 
     model_bundle = nib.streamlines.load(model_filepath).streamlines
-    model_bundle = transform_streamlines(model_bundle,
-                                         bsg.transformation)
+    model_bundle = transform_streamlines(model_bundle, transformation)
 
     # Use for logging and finding the bundle_id
     shorter_tag, ext = os.path.splitext(os.path.basename(model_filepath))
