@@ -77,7 +77,7 @@ from scilpy.io.utils import (add_processes_arg, add_sphere_arg,
                              assert_outputs_exist, load_matrix_in_any_format,
                              parse_sh_basis_arg, verify_compression_th)
 from scilpy.tracking.propagator import ODFPropagator
-from scilpy.tracking.rap import RAPContinue, RAPSwitch
+from scilpy.tracking.rap import RAPContinue, RAPSwitch, RAPHybrid
 from scilpy.tracking.seed import CustomSeedsDispenser, SeedGenerator
 from scilpy.tracking.tracker import Tracker
 from scilpy.tracking.utils import (add_mandatory_options_tracking,
@@ -338,6 +338,7 @@ def main():
         propagators = {}
         loaded_datasets = {}
         prev_res = None
+        graph_tracking = False
         for label, cfg in rap_params.get('methods', {}).items():
             if cfg.get('propagator').lower() == 'odf':
                 filename = cfg['filename']
@@ -377,6 +378,12 @@ def main():
                     args.sf_threshold_init, theta, args.sphere,
                     sub_sphere=args.sub_sphere, space=our_space,
                     origin=our_origin, is_legacy=is_legacy)
+            elif cfg.get('propagator').lower() == 'graph':
+                propagators[label] = cfg['filename']
+                graph_tracking = True
+                logging.warning("You are using graph tracking. Make sure that " \
+                "the seed mask excludes all graph regions. Think of using " \
+                "scil_volume_math difference [your seed mask] [graph mask]")
             else:
                 raise ValueError(
                     f"Unknown propagator type '{cfg.get('propagator')}"
@@ -414,10 +421,15 @@ def main():
         rap_label_res = rap_label_img.header.get_zooms()[:3]
         rap_volume = DataVolume(rap_label_data, rap_label_res, 'nearest')
 
+    bbox_valid_check = True
     if args.rap_method == "continue":
         rap = RAPContinue(rap_volume, propagator, step_size=vox_step_size)
     elif args.rap_method == "switch":
-        rap = RAPSwitch(rap_volume, propagators)
+        if graph_tracking is True:
+            rap = RAPHybrid(rap_volume, propagators)
+            bbox_valid_check = False
+        else:
+            rap = RAPSwitch(rap_volume, propagators)
     else:
         rap = None
 
@@ -463,7 +475,7 @@ def main():
     sft = StatefulTractogram(streamlines, mask_img,
                              space=our_space, origin=our_origin,
                              data_per_streamline=data_per_streamline)
-    save_tractogram(sft, args.out_tractogram)
+    save_tractogram(sft, args.out_tractogram, bbox_valid_check=bbox_valid_check)
 
 
 if __name__ == "__main__":
