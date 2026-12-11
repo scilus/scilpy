@@ -462,9 +462,23 @@ class Tracker(object):
             line = self._propagate_line(line, tracking_info)
 
         # Clean streamline
-        if self.min_length <= length(np.array(line)) * self.propagator.datavolume.voxres[0] <= self.max_length:
+        # Tiny tolerance for float rounding.
+        total_length = self._line_length(line)
+        if self.min_length <= total_length <= self.max_length * (1 + 1e-9):
             return line
         return None
+
+    def _length_scale(self):
+        """Factor to convert a length in tracking space to mm."""
+        if self.space == Space.VOX:
+            return self.propagator.datavolume.voxres[0]
+        return 1.0
+
+    def _line_length(self, points):
+        """Length in mm of a list of 3D points."""
+        if len(points) < 2:
+            return 0.0
+        return float(length(np.asarray(points))) * self._length_scale()
 
     def _propagate_line(self, line, previous_dir):
         """
@@ -498,7 +512,12 @@ class Tracker(object):
         in_rap_region = False  # Track whether we're currently in RAP region
         step_count = 0
 
-        while length(np.array(line)) * self.propagator.datavolume.voxres[0] < self.max_length and propagation_can_continue:
+        # Keep a running length instead of recomputing it at every step.
+        scale = self._length_scale()
+        line_length = self._line_length(line)
+
+        while line_length < self.max_length and propagation_can_continue:
+            n_before = len(line)
 
             # Call the RAP function if needed. Can advance of as many points
             # as they want.
@@ -551,6 +570,19 @@ class Tracker(object):
                     line.append(new_pos)
 
             previous_dir = new_dir
+
+            # Update the length. If the new points go past max_length, remove
+            # them and stop, so the streamline is kept instead of rejected.
+            if len(line) > n_before:
+                new_pts = np.asarray(line[n_before - 1:])
+                seg = np.linalg.norm(np.diff(new_pts, axis=0), axis=1) * scale
+                line_length += float(seg.sum())
+                if line_length > self.max_length:
+                    while (line_length > self.max_length
+                           and len(line) > n_before):
+                        line.pop()
+                        line_length -= float(seg[len(line) - n_before])
+                    break
 
         logging.debug(f"TRACKER end of propagation: {len(line)} total points, last pos={np.round(line[-1], 2)}")
         return line

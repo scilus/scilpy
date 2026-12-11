@@ -298,6 +298,8 @@ def main():
     mask_data = mask_img.get_fdata(caching='unchanged', dtype=float)
 
     # ------- INSTANTIATING PROPAGATOR -------
+    propagator = None
+    propagators = {}
     if args.in_odf:
         logging.info("Loading ODF SH data.")
         odf_sh_img = nib.load(args.in_odf)
@@ -331,11 +333,10 @@ def main():
             args.sf_threshold, args.sf_threshold_init, theta, args.sphere,
             sub_sphere=args.sub_sphere,
             space=our_space, origin=our_origin, is_legacy=is_legacy)
-        propagators = {args.in_odf: propagator}
+        # Add to the dict, so label propagators from --rap_params are kept.
+        propagators[args.in_odf] = propagator
 
-    elif args.rap_method == "switch":
-        propagator = None
-        propagators = {}
+    if args.rap_method == "switch":
         loaded_datasets = {}
         prev_res = None
         for label, cfg in rap_params.get('methods', {}).items():
