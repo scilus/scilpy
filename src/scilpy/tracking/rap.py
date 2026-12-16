@@ -2,15 +2,16 @@
 
 import logging
 import numpy as np
-import random
 
 from scipy.ndimage import binary_dilation
-from scipy.interpolate import splprep, splev, PchipInterpolator
+from dipy.tracking.streamline import set_number_of_points
+
 
 from scilpy.graph.io import load_graph
 from scilpy.graph.solve import solve_dijkstra_multiple_paths, path_is_valid
 from scilpy.tracking.utils import TrackingDirection
 from scilpy.graph.reconst import _get_lobe_id
+from scilpy.tractograms.streamline_operations import smooth_line_spline
 
 
 class RAP:
@@ -77,7 +78,7 @@ class RAPContinue(RAP):
 class RAPSwitch(RAP):
     """RAP class that switches tracking parameters when inside the RAP mask/label."""
 
-    def __init__(self, rap_volume, propagators: dict, hybrid_tracking=False):
+    def __init__(self, rap_volume, propagators: dict, graph_tracking=False):
         """
         Parameters
         ----------
@@ -88,8 +89,8 @@ class RAPSwitch(RAP):
             If --in_odf is provided, contains {odf_path: propagator}
             as default. Additional propagators are keyed by their label,
             loaded from the 'filename' key in rap_policies.json.
-        hybrid_tracking : bool
-            True if we are using hybrid tracking (classical + graph tracking)
+        graph_tracking : bool
+            True if we are using hybrid tracking (local + graph tracking)
         """
         base_propagator = list(propagators.values())[
             0] if propagators else None
@@ -107,7 +108,7 @@ class RAPSwitch(RAP):
         else:
             self._base = {}
 
-        if not hybrid_tracking:
+        if not graph_tracking:
             # Check if all labels in the volume are covered by the configuration
             unique_labels = np.unique(rap_volume.data)
             # Remove 0 (background) and convert to int
@@ -239,7 +240,7 @@ class RAPHybrid(RAPSwitch):
         odf_propagators = {k: v for k, v in propagators.items()
                            if k not in graph_entries}
 
-        super().__init__(rap_volume, odf_propagators, hybrid_tracking=True)
+        super().__init__(rap_volume, odf_propagators, graph_tracking=True)
 
         # Right now we assume that only one graph is provided.
         # Multiple regions can have a graph label, as long as all
@@ -450,10 +451,12 @@ class RAPHybrid(RAPSwitch):
         Modifies the positions of all points in a path according to 
         the distance between the streamline's last point before entering the graph 
         region and the streamline's first point in the graph region. 
+        
         Parameters
         ----------
         path_voxel: np.ndarray
             The path, represented as a list of voxels. 
+        
         Returns
         -------
         new_path : np.ndarray
@@ -464,14 +467,9 @@ class RAPHybrid(RAPSwitch):
         new_path = [point + diff for point in path_voxel]
         return new_path
 
-    def _interpolate_path(self, path_voxel, samples_per_voxel=20, end_blend_length=3.0):
+    def _interpolate_path(self, path_voxel, samples_per_voxel=20):
         """
-        Turn a voxel path into a smooth, densely sampled curve.
-
-        The curve is a PCHIP interpolation in the middle and a linear
-        interpolation near both ends, blended with a smoothstep over
-        `end_blend_length`. This keeps the ends aligned with the first and last
-        segments of the path, where PCHIP's one-sided slopes can bend.
+        Turn a voxel path into a smooth curve.
 
         Parameters
         ----------
@@ -479,50 +477,18 @@ class RAPHybrid(RAPSwitch):
             The path, represented as a list of voxels.
         samples_per_voxel : float, optional
             Number of output samples per unit of path length.
-        end_blend_length : float, optional
-            Distance (in voxels) from each end over which the curve goes from
-            linear to smooth.
 
         Returns
         -------
-        blended_curve : np.ndarray
+        path_smooth : np.ndarray
             Coordinates of the interpolated curve.
         """
-        path_points = np.asarray(path_voxel, dtype=float)
 
-        if len(path_points) < 2:
-            return path_points.copy()
+        path = np.asarray(path_voxel, dtype=np.float32) 
+        path_resampled = set_number_of_points(path, nb_points=len(path) * samples_per_voxel)
+        path_smooth = smooth_line_spline(path_resampled, 5.0, 10)
 
-        # Arc length: distance travelled from the start of the path
-        segment_lengths = np.linalg.norm(np.diff(path_points, axis=0), axis=1)
-        arc_length = np.concatenate([[0.0], np.cumsum(segment_lengths)])
-        total_length = arc_length[-1]
-
-        # Sample positions spaced evenly along the path
-        n_samples = max(2, int(np.ceil(total_length * samples_per_voxel)) + 1)
-        sample_positions = np.linspace(0.0, total_length, n_samples)
-
-        # Two interpolations evaluated at the same positions
-        smooth_curve = PchipInterpolator(
-            arc_length, path_points, axis=0)(sample_positions)
-        linear_curve = np.column_stack([
-            np.interp(sample_positions, arc_length, path_points[:, axis])
-            for axis in range(3)
-        ])
-
-        # Blending weight: 0 at both ends, 1 beyond the end_blend distance
-        effective_end_blend = min(end_blend_length, total_length / 2)
-        distance_to_nearest_end = np.minimum(sample_positions,
-                                             total_length - sample_positions)
-        smooth_weight = np.clip(
-            distance_to_nearest_end / effective_end_blend, 0.0, 1.0)
-        smooth_weight = smooth_weight**2 * \
-            (3.0 - 2.0 * smooth_weight)  # smoothstep
-        smooth_weight = smooth_weight[:, None]
-
-        blended_curve = smooth_weight * smooth_curve + \
-            (1.0 - smooth_weight) * linear_curve
-        return blended_curve
+        return path_smooth
 
     def _get_max_support(self):
         """
@@ -573,5 +539,5 @@ class RAPHybrid(RAPSwitch):
         edge_supports = np.maximum(edge_supports, 1e-12)
 
         path_cost = np.sum(step_lengths * -np.log(edge_supports))
-        exponent = min(path_cost / tau, 700.0)
+        exponent = path_cost / tau
         return float(np.exp(-exponent))

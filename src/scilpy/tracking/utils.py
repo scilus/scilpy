@@ -57,7 +57,7 @@ def add_mandatory_options_tracking(p, fodf_optional=False):
                  '    "1": {"propagator": "ODF", "filename": str,\n'
                  '          "sh_basis": str, "algo": str,\n'
                  '          "theta": float, "step_size": float},\n'
-                 '    "2": {"propagator": "ODF", "filename": str,\n'
+                 '    "2": {"propagator": "graph", "filename": str,\n'
                  '          "sh_basis": str, "algo": str,\n'
                  '          "theta": float, "step_size": float}\n'
                  '  }\n'

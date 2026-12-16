@@ -42,12 +42,14 @@ A few notes on Region-Adaptive Propagation (RAP):
     volume (--rap_labels) or a binary mask (--rap_mask)
     - Method 'continue': continues tracking with the same parameters inside the
       RAP region.
-    - Method 'switch': switches algo, theta, step_size, and fODF model per
-      label, based on a JSON policy file (--rap_params). --in_odf and
-      --rap_params are mutually exclusive. Each label in the JSON must specify
-      a propagator type, filename and sh_basis. Multiple labels can share the
-      fODF file without loading it twice in memory. See --rap_params help for
-      expected JSON format
+    - Method 'switch': switches propagator (ODF or graph), algo, theta, 
+      step_size, and fODF/graph model per label, based on a JSON policy file 
+      (--rap_params). --in_odf and --rap_params are mutually exclusive. 
+      Each label in the JSON must specify a propagator type, filename and sh_basis.
+      Multiple labels can share the same file without loading it twice in memory. 
+      Multiple labels can share the same graph file, but only one graph file can
+      be loaded for the moment. The graph must correspond exactly to only the regions 
+      labeled as graph regions. See --rap_params help for expected JSON format.
 
 -------------------------------------------------------------------------------
 Reference:
