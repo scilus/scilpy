@@ -61,7 +61,7 @@ def get_testing_files_dict():
         "tractograms.zip": "964113f307213523d784b3dbf3a5117a",
         "mrds.zip": "5abe6092400e11e9bb2423e2c387e774",
         "lesions.zip": "dbd160b4c0c5d2db9cada875c0bbb00c",
-        "fibercup.zip" : "bde939b6434864bcb5b91f6740518917"
+        "fibercup.zip": "bde939b6434864bcb5b91f6740518917"
     }
 
 
