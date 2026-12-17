@@ -7,7 +7,7 @@ import nibabel as nib
 def solve_dijkstra_single_path(graph, node_to_voxel, voxel_to_node, nodes_mask, start_node=None, exit_mask=None):
     """
     Computes the shortest paths from one node to any node in the exit mask.
-
+    
     Parameters
     ----------
     graph : scipy.sparse.csr_array
@@ -25,7 +25,7 @@ def solve_dijkstra_single_path(graph, node_to_voxel, voxel_to_node, nodes_mask, 
         Starting point from which we calculate the shortest path.
     exit mask : np.ndarray, optional
         Allowed endpoints for the shortest path.
-
+    
     Returns
     -------
     path_node : np.ndarray
@@ -42,15 +42,22 @@ def solve_dijkstra_single_path(graph, node_to_voxel, voxel_to_node, nodes_mask, 
     for voxel in np.argwhere(exit_mask):
         nodes = voxel_to_node[tuple(voxel)]
         for node in nodes:
-            targets.append(node)
+            if node != -1:
+                targets.append(node)
 
     dist_matrix, predecessors = dijkstra(graph,
                                          directed=True,
                                          indices=start_node,
                                          return_predecessors=True)
 
+    # Keep only the targets that can be reached from start_node
+    reachable = [t for t in targets
+                 if np.isfinite(dist_matrix[t]) and t != start_node]
+    if not reachable:
+        return None
+
     best_target = min(
-        targets,
+        reachable,
         key=lambda t: dist_matrix[t] /
         _path_length(predecessors, start_node, t, node_to_voxel)
     )
@@ -150,9 +157,11 @@ def _path_length(predecessors, start, end, node_to_voxel):
     node = end
     while node != start:
         prev = predecessors[node]
-        if prev != -9999:
-            length += np.linalg.norm(node_to_voxel[node,
-                                     :3] - node_to_voxel[prev, :3])
+        if prev == -9999:
+            # No path from start to end
+            return np.inf
+        length += np.linalg.norm(node_to_voxel[node, :3]
+                                 - node_to_voxel[prev, :3])
         node = prev
     return max(length, 1e-6)
 
