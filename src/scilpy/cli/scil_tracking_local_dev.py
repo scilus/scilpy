@@ -429,6 +429,11 @@ def main():
     elif args.rap_method == "switch":
         if graph_tracking is True:
             rap = RAPHybrid(rap_volume, propagators)
+            # Interpolation and path correction (offset) makes some streamlines
+            # exit the bounding box. For now, we set the bounding box check to false
+            # to be able to save the tractogram. 
+            # We should fix the root cause to eventually be able to set
+            # the bounding box check to true. 
             bbox_valid_check = False
         else:
             rap = RAPSwitch(rap_volume, propagators)

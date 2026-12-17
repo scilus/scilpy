@@ -217,7 +217,7 @@ class RAPSwitch(RAP):
 
 class RAPHybrid(RAPSwitch):
 
-    # This class could probably be fused with RAPSwitch eventually
+    # TODO Fuse this class with the RAPSwitch class. 
 
     def __init__(self, rap_volume, propagators: dict):
         """
